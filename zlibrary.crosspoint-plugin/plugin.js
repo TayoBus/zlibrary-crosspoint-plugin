@@ -1,8 +1,16 @@
-/* CrossPoint browser plugin: Z-Library search and EPUB download. */
+/* CrossPoint browser plugin: Z-Library search and EPUB download, with the
+   same send options as the CrossPoint companion app: optimize the EPUB for
+   the reader's screen, fix cover/details via metadata.dev, and rename from
+   the book's metadata. Optimization reuses the firmware's own optimizer
+   (/js/epub-optimizer.js, the File Manager's), so nothing is vendored here. */
 CrossPoint.registerPlugin((container, api) => {
   const PLUGIN = "zlibrary";
   const SESSION_KEY = `crosspoint:${PLUGIN}:session`;
   const BASE_KEY = `crosspoint:${PLUGIN}:base`;
+  const PREFS_KEY = `crosspoint:${PLUGIN}:prefs`;
+  const METADATA_API = "https://api.metadata.dev/epub";
+  const METADATA_LIMIT = 30 * 1024 * 1024; // the service's upload limit
+  const DEFAULT_DEST = "/Books/Z-Library";
 
   const style = document.createElement("style");
   style.textContent = `
@@ -16,6 +24,14 @@ CrossPoint.registerPlugin((container, api) => {
     .zl-status { min-height: 1.4em; margin: .7rem 0; }
     .zl-result { border-top: 1px solid #8886; padding: .7rem 0; }
     .zl-result-title { font-weight: 600; }
+    .zl-options { border-top: 1px solid #8886; margin-top: .8rem; padding-top: .4rem; }
+    .zl-options h3 { margin: .4rem 0; font-size: 1em; }
+    .zl-check { display: flex; gap: .55rem; align-items: flex-start; margin: .55rem 0; }
+    .zl-check input { margin-top: .2rem; }
+    .zl-check .zl-muted { display: block; }
+    .zl-quality { display: flex; gap: .55rem; align-items: center; margin: .55rem 0 .55rem 1.6rem; }
+    .zl-quality input { flex: 1; }
+    .zl-log { white-space: pre-wrap; word-break: break-word; font-size: .82em; max-height: 16em; overflow: auto; border: 1px solid #8886; padding: .55rem; margin: .7rem 0; }
   `;
   container.appendChild(style);
 
@@ -70,7 +86,54 @@ CrossPoint.registerPlugin((container, api) => {
       <span data-role="page" class="zl-muted">Page 1</span>
       <button data-role="next" type="button" disabled>Next page</button>
     </div>
+    <div class="zl-options">
+      <h3>Save options</h3>
+      <p class="zl-muted">Applied to books downloaded above and to EPUBs uploaded below. Processing happens in this browser; the book only reaches the SD card once, in its final form.</p>
+      <div class="zl-row">
+        <label>Destination folder on the SD card
+          <input data-role="dest" type="text" spellcheck="false">
+        </label>
+      </div>
+      <label class="zl-check">
+        <input data-role="optimize" type="checkbox">
+        <span>Optimize EPUB
+          <span class="zl-muted">Grayscale images sized for your reader, SVG covers fixed, embedded fonts removed. Uses the reader firmware's own optimizer.</span>
+        </span>
+      </label>
+      <div class="zl-quality" data-role="quality-row" hidden>
+        <label for="zl-quality">Image quality</label>
+        <input id="zl-quality" data-role="quality" type="range" min="30" max="95" step="5">
+        <span data-role="quality-value"></span>
+      </div>
+      <label class="zl-check">
+        <input data-role="fix-metadata" type="checkbox">
+        <span>Fix cover and details
+          <span class="zl-muted">Uploads the whole book to metadata.dev to repair its cover, title, author, description and series (30 MB limit). The book's text is not touched. Off unless you turn it on.</span>
+        </span>
+      </label>
+      <label class="zl-check">
+        <input data-role="rename" type="checkbox">
+        <span>Rename from metadata
+          <span class="zl-muted">Save as “Title - Author.epub” from the book's own metadata. A book repaired by metadata.dev is always named this way.</span>
+        </span>
+      </label>
+      <div class="zl-row">
+        <label>Or upload an EPUB from this device
+          <input data-role="upload-file" type="file" accept=".epub,application/epub+zip">
+        </label>
+        <button data-role="upload" type="button">Upload EPUB</button>
+      </div>
+      <div class="zl-row">
+        <label>Or fix a book already on the SD card
+          <input data-role="sd-folder" type="text" spellcheck="false">
+        </label>
+        <button data-role="sd-list" type="button">List EPUBs</button>
+      </div>
+      <p class="zl-muted">Applies the options above in place: the book is read into this browser, processed, and written back over itself (renamed too, when the options say so). If processing fails, the book on the card is left untouched.</p>
+      <div data-role="sd-results"></div>
+    </div>
     <div data-role="status" class="zl-status" role="status" aria-live="polite"></div>
+    <pre data-role="log" class="zl-log" hidden></pre>
     <div data-role="results"></div>
   `;
   container.appendChild(root);
@@ -84,10 +147,66 @@ CrossPoint.registerPlugin((container, api) => {
   const status = $("status");
   const results = $("results");
   const pageLabel = $("page");
+  const destInput = $("dest");
+  const optimizeInput = $("optimize");
+  const qualityRow = $("quality-row");
+  const qualityInput = $("quality");
+  const qualityValue = $("quality-value");
+  const fixMetadataInput = $("fix-metadata");
+  const renameInput = $("rename");
+  const uploadFileInput = $("upload-file");
+  const sdFolderInput = $("sd-folder");
+  const sdResults = $("sd-results");
+  const logBox = $("log");
   let currentPage = 1;
   let lastQuery = "";
+  let busy = false;
 
   baseInput.value = localStorage.getItem(BASE_KEY) || "";
+
+  // Save options persist in this browser, like the companion app's prefs.
+  // Everything that changes the book (or sends it to metadata.dev) is off
+  // until the user turns it on.
+  const prefs = { dest: DEFAULT_DEST, optimize: false, quality: 85, fixMetadata: false, rename: false, sdFolder: "/Books" };
+  try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREFS_KEY) || "{}")); } catch (_) { /* defaults */ }
+  destInput.value = prefs.dest;
+  sdFolderInput.value = prefs.sdFolder;
+  optimizeInput.checked = !!prefs.optimize;
+  qualityInput.value = String(Math.max(30, Math.min(95, Number(prefs.quality) || 85)));
+  fixMetadataInput.checked = !!prefs.fixMetadata;
+  renameInput.checked = !!prefs.rename;
+
+  function currentPrefs() {
+    return {
+      dest: destInput.value.trim() || DEFAULT_DEST,
+      optimize: optimizeInput.checked,
+      quality: Number(qualityInput.value) || 85,
+      fixMetadata: fixMetadataInput.checked,
+      rename: renameInput.checked,
+      sdFolder: sdFolderInput.value.trim() || "/Books"
+    };
+  }
+
+  function refreshOptionUi() {
+    qualityRow.hidden = !optimizeInput.checked;
+    qualityValue.textContent = qualityInput.value;
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(currentPrefs())); } catch (_) { /* convenience only */ }
+  }
+  for (const input of [destInput, optimizeInput, qualityInput, fixMetadataInput, renameInput, sdFolderInput]) {
+    input.addEventListener("change", refreshOptionUi);
+    input.addEventListener("input", refreshOptionUi);
+  }
+  refreshOptionUi();
+
+  function logLine(tag, message) {
+    logBox.hidden = false;
+    logBox.textContent += `${tag}: ${message}\n`;
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+  function clearLogLines() {
+    logBox.textContent = "";
+    logBox.hidden = true;
+  }
 
   async function loadLocalCredentials() {
     try {
@@ -252,7 +371,7 @@ CrossPoint.registerPlugin((container, api) => {
       "Accept": "application/json",
       "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
       "Cookie": cookieHeader(session),
-      "User-Agent": "CrossPoint-ZLibrary/0.1"
+      "User-Agent": "CrossPoint-ZLibrary/0.2"
     }, form.toString(), "Search");
 
     const books = data.books || data.data?.books || data.response?.books || [];
@@ -299,16 +418,264 @@ CrossPoint.registerPlugin((container, api) => {
     return cleaned || "book";
   }
 
+  // --- Save options: optimize / fix metadata / rename ---------------------
+  // The pipeline mirrors the companion app's Send: repair first (so the
+  // optimizer fits the new cover to the screen), then optimize, then name
+  // the file from its metadata when asked (always after a repair).
+
+  function destFolder(prefs) {
+    const folder = String(prefs.dest || DEFAULT_DEST).trim().replace(/\/+$/, "") || "/";
+    if (!folder.startsWith("/") || folder.split("/").includes("..")) {
+      throw new Error("Destination folder must be an absolute SD-card path like /Books/Z-Library.");
+    }
+    return folder;
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "0 B";
+    const unit = Math.min(3, Math.floor(Math.log(Math.abs(bytes)) / Math.log(1024)));
+    return `${(bytes / 1024 ** unit).toFixed(1)} ${["B", "KB", "MB", "GB"][unit]}`;
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  // The firmware optimizer logs HTML-formatted messages; show plain text.
+  function plainText(html) {
+    return new DOMParser().parseFromString(String(html), "text/html").body.textContent;
+  }
+
+  async function fetchWithTimeout(url, options, ms) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const scriptLoads = new Map();
+  function loadScriptOnce(src) {
+    if (!scriptLoads.has(src)) {
+      scriptLoads.set(src, new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = src;
+        script.onload = resolve;
+        script.onerror = () => { scriptLoads.delete(src); reject(new Error(`Could not load ${src} from the reader.`)); };
+        document.body.appendChild(script);
+      }));
+    }
+    return scriptLoads.get(src);
+  }
+
+  // Load the firmware's JSZip + EPUB optimizer (the File Manager's copies)
+  // and give the optimizer the host globals it expects from its page:
+  // screen size and quality settings, plus plain-text log helpers. On a
+  // page that already provides them (the File Manager), the page's own
+  // settings and log win and nothing is reloaded.
+  async function ensureEpubTools(quality) {
+    let profile = { width: 480, height: 800 }; // X4 / Sticky; X3 below
+    let embeddedFonts = false;
+    try {
+      const response = await fetchWithTimeout("/api/status", {}, 6000);
+      if (response.ok) {
+        const data = await response.json();
+        if (data.device === "X3") profile = { width: 528, height: 792 };
+        embeddedFonts = data.embeddedFonts === true;
+      }
+    } catch (_) { /* defaults above, like the File Manager's fallback */ }
+
+    const setGlobal = (name, value, onlyIfUndefined = false) => {
+      if (onlyIfUndefined && typeof window[name] !== "undefined") return;
+      window[name] = value;
+    };
+    setGlobal("MAX_WIDTH", profile.width);
+    setGlobal("MAX_HEIGHT", profile.height);
+    setGlobal("JPEG_QUALITY", Math.max(1, Math.min(95, Math.round(Number(quality) || 85))));
+    setGlobal("ENABLE_GRAYSCALE", true);
+    setGlobal("ENABLE_AUTO_CROP", false);
+    setGlobal("HANDEDNESS", "right", true);
+    setGlobal("OVERLAP_PERCENT", 5, true);
+    setGlobal("DEVICE_EMBEDDED_FONTS", embeddedFonts);
+    setGlobal("operationCancelled", false);
+    setGlobal("isBatchMode", false, true);
+    setGlobal("exportLogCheckbox", null, true);
+    setGlobal("autoCropProtectedPaths", new Set(), true);
+    setGlobal("getImageState", () => 0, true);
+    setGlobal("formatBytes", formatBytes, true);
+    setGlobal("escapeHtml", escapeHtml, true);
+    setGlobal("log", (message, type, tag) => logLine(tag || "INFO", plainText(message)), true);
+    setGlobal("logImage", (name, width, height, format, size, newWidth, newHeight, newSize) =>
+      logLine("IMAGE", `${name}: ${String(format).toUpperCase()} ${width}×${height}, ${formatBytes(size)} → JPEG ${newWidth}×${newHeight}, ${formatBytes(newSize)}`), true);
+    setGlobal("logFix", (type, detail) => logLine("FIX", `${type}: ${plainText(detail)}`), true);
+    setGlobal("logSummary", (originalSize, newSize, seconds) => {
+      const delta = originalSize - newSize;
+      const change = delta >= 0
+        ? `Saved ${formatBytes(delta)} (${originalSize ? (delta / originalSize * 100).toFixed(1) : "0.0"}%)`
+        : `Increased by ${formatBytes(-delta)}`;
+      logLine("SUMMARY", `${formatBytes(originalSize)} → ${formatBytes(newSize)}. ${change}. ${Number(seconds).toFixed(1)}s.`);
+    }, true);
+    setGlobal("clearLog", () => {}, true);
+    setGlobal("showLog", () => {}, true);
+    setGlobal("exportLogToFile", () => {}, true);
+
+    if (typeof JSZip === "undefined") await loadScriptOnce("/js/jszip.min.js");
+    if (typeof convertEpubFile === "undefined") await loadScriptOnce("/js/epub-optimizer.js");
+    if (typeof convertEpubFile === "undefined") {
+      throw new Error("This firmware does not provide the EPUB optimizer (/js/epub-optimizer.js). Turn off Optimize EPUB to save the original.");
+    }
+  }
+
+  // metadata.dev identifies the book and rewrites its cover, title, author,
+  // description and series; the text is not touched. This uploads the whole
+  // file to that service, so it only runs when the user turned it on.
+  // Returns the repaired file, or null (reason logged) to carry on as-is.
+  async function repairEpub(file) {
+    const skip = (why) => { logLine("INFO", `${why}; saved with its own cover and details.`); return null; };
+    if (file.size > METADATA_LIMIT) return skip("Too large for metadata.dev (30 MB limit)");
+    setStatus("Fixing cover and details via metadata.dev…");
+    try {
+      const response = await fetchWithTimeout(METADATA_API, {
+        method: "POST",
+        headers: { "Content-Type": "application/epub+zip" },
+        body: file
+      }, 90000);
+      if (!response.ok) {
+        return skip(response.status === 404
+          ? "metadata.dev couldn't identify this book"
+          : `metadata.dev couldn't repair this book (${response.status})`);
+      }
+      const fixed = await response.blob();
+      let report = {};
+      try { report = JSON.parse(decodeURIComponent(response.headers.get("x-report") || "{}")); }
+      catch (_) { /* the repaired file is still good without its report */ }
+      const brief = (value) => {
+        const text = typeof value === "string" ? value : JSON.stringify(value);
+        return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+      };
+      for (const issue of report.issues || []) {
+        if (issue.now != null) logLine("FIX", `${issue.field}: ${issue.was == null ? "missing" : brief(issue.was)} → ${brief(issue.now)}`);
+      }
+      for (const note of report.notes || []) logLine("INFO", String(note));
+      return new File([fixed], file.name, { type: "application/epub+zip", lastModified: file.lastModified });
+    } catch (error) {
+      return skip(`Couldn't reach metadata.dev (${error.message || error})`);
+    }
+  }
+
+  async function processEpub(file, prefs) {
+    let repaired = false;
+    if (prefs.fixMetadata) {
+      const fixed = await repairEpub(file);
+      if (fixed) { file = fixed; repaired = true; }
+    }
+    let name = file.name;
+    if (prefs.optimize || prefs.rename || repaired) {
+      await ensureEpubTools(prefs.quality);
+    }
+    if (prefs.optimize) {
+      setStatus(`Optimizing “${file.name}” for your reader…`);
+      const blob = await convertEpubFile(file, (percent) =>
+        setStatus(`Optimizing “${file.name}”… ${Math.round(percent)}%`));
+      file = new File([blob], file.name, { type: "application/epub+zip", lastModified: file.lastModified });
+    }
+    // A repaired book has a trustworthy title and author, so it is named
+    // after them even without the rename option (companion-app behavior).
+    if ((prefs.rename || repaired) && typeof getMetadataFilenameForEpub === "function") {
+      try {
+        const metadataName = await getMetadataFilenameForEpub(file);
+        if (metadataName) name = metadataName;
+      } catch (_) { /* keep the current name */ }
+    }
+    return { file, name, repaired };
+  }
+
+  async function ensureFolder(folder) {
+    const parts = folder.split("/").filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      const parent = `/${parts.slice(0, i).join("/")}`;
+      try {
+        await fetch("/mkdir", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ path: parent, name: parts[i] }).toString()
+        });
+      } catch (_) { /* already exists, or the upload below will say so */ }
+    }
+  }
+
+  async function uploadToReader(file, folder, name) {
+    await ensureFolder(folder);
+    const form = new FormData();
+    form.append("file", file, name);
+    const response = await fetch(`/upload?path=${encodeURIComponent(folder)}&overwrite=1`, {
+      method: "POST",
+      body: form
+    });
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).trim();
+      throw new Error(detail || `Upload to the reader failed (HTTP ${response.status}).`);
+    }
+    return folder === "/" ? `/${name}` : `${folder}/${name}`;
+  }
+
+  // Process per the save options, then write the result to the SD card.
+  // If processing fails, the original is saved instead (the File Manager's
+  // fallback) and the status line says so; nothing is silently dropped.
+  async function saveProcessed(file, prefs, fallbackName) {
+    const folder = destFolder(prefs);
+    let processed;
+    let note = "";
+    try {
+      processed = await processEpub(file, prefs);
+    } catch (error) {
+      logLine("ERROR", `Processing failed: ${error.message || error}`);
+      processed = { file, name: fallbackName };
+      note = " Processing failed, so the original was saved instead.";
+    }
+    setStatus(`Saving “${processed.name}” to the SD card…`);
+    const path = await uploadToReader(processed.file, folder, processed.name);
+    return { path, note };
+  }
+
+  function stagingPath(prefs) {
+    // Download to the plugin's own folder first (hidden on most installs,
+    // so the staging copy never shows in the Library), then read it back
+    // into the browser for processing: api.relay caps bodies at 64 KB and
+    // api.writeFile at 256 KB, so the SD card is the only way to get a
+    // whole EPUB into the browser and back out again.
+    if (api.dir) return `${String(api.dir).replace(/\/+$/, "")}/staging.epub`;
+    return `${destFolder(prefs)}/zlibrary-staging.epub`;
+  }
+
+  async function deleteFromReader(path) {
+    try {
+      await fetch("/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ path }).toString()
+      });
+    } catch (_) { /* a leftover staging file is harmless; next run replaces it */ }
+  }
+
   async function downloadBook(book, button) {
     const session = readSession();
     if (!session) throw new Error("Your tab session expired. Sign in again.");
+    if (busy) throw new Error("Another book is still being saved. Wait for it to finish.");
+    const prefs = currentPrefs();
+    const folder = destFolder(prefs);
+    const fileName = `${safeFilePart(book.title)}.epub`;
+    busy = true;
     button.disabled = true;
+    clearLogLines();
     setStatus(`Getting the download link for “${book.title}”…`);
     try {
       const data = await relayJson("GET", `${session.base}/eapi/book/${encodeURIComponent(book.id)}/${encodeURIComponent(book.hash)}/file`, {
         "Accept": "application/json",
         "Cookie": cookieHeader(session),
-        "User-Agent": "CrossPoint-ZLibrary/0.1"
+        "User-Agent": "CrossPoint-ZLibrary/0.2"
       }, undefined, "Preparing download");
       const link = data.file?.downloadLink || data.downloadLink || data.url || data.link;
       if (!link) throw new Error(apiError(data, "The service did not return a download link."));
@@ -317,16 +684,145 @@ CrossPoint.registerPlugin((container, api) => {
       if (downloadUrl.protocol !== "https:" || downloadUrl.username || downloadUrl.password) {
         throw new Error("The service returned an unsafe download address; no file was downloaded.");
       }
-      const destination = `/Books/Z-Library/${safeFilePart(book.title)}.epub`;
-      setStatus(`Downloading “${book.title}” to the X4 Pro…`);
-      const result = await api.fetchToSd(downloadUrl.href, destination, {
-        "User-Agent": "CrossPoint-ZLibrary/0.1"
-      });
-      if (result.status < 200 || result.status >= 300 || result.complete === false) {
-        throw new Error(result.error || `Download failed (HTTP ${result.status || "?"}).`);
+      const needsProcessing = prefs.optimize || prefs.fixMetadata || prefs.rename;
+      if (!needsProcessing) {
+        // Fast path, unchanged: the reader downloads straight to the SD
+        // card and the book never passes through this browser.
+        const destination = `${folder}/${fileName}`;
+        setStatus(`Downloading “${book.title}” to the reader…`);
+        const result = await api.fetchToSd(downloadUrl.href, destination, {
+          "User-Agent": "CrossPoint-ZLibrary/0.2"
+        });
+        if (result.status < 200 || result.status >= 300 || result.complete === false) {
+          throw new Error(result.error || `Download failed (HTTP ${result.status || "?"}).`);
+        }
+        setStatus(`Saved to ${destination}.`);
+        return;
       }
-      setStatus(`Saved to ${destination}.`);
+      // Processing path: stage on the SD card, read back into the browser,
+      // repair/optimize/rename here, upload the final file, drop staging.
+      const staging = stagingPath(prefs);
+      try {
+        setStatus(`Downloading “${book.title}” to the reader…`);
+        const result = await api.fetchToSd(downloadUrl.href, staging, {
+          "User-Agent": "CrossPoint-ZLibrary/0.2"
+        });
+        if (result.status < 200 || result.status >= 300 || result.complete === false) {
+          throw new Error(result.error || `Download failed (HTTP ${result.status || "?"}).`);
+        }
+        const response = await fetch(`/download?path=${encodeURIComponent(staging)}`, { cache: "no-store" });
+        if (!response.ok) throw new Error(`Could not read the downloaded book back from the reader (HTTP ${response.status}).`);
+        const file = new File([await response.blob()], fileName, { type: "application/epub+zip" });
+        const { path, note } = await saveProcessed(file, prefs, fileName);
+        setStatus(`Saved to ${path}.${note}`);
+      } finally {
+        await deleteFromReader(staging);
+      }
     } finally {
+      busy = false;
+      button.disabled = false;
+    }
+  }
+
+  async function uploadLocalEpub(button) {
+    const file = uploadFileInput.files && uploadFileInput.files[0];
+    if (!file) throw new Error("Choose an EPUB file first.");
+    if (!/\.epub$/i.test(file.name)) throw new Error("Only .epub files can be uploaded here.");
+    if (busy) throw new Error("Another book is still being saved. Wait for it to finish.");
+    const prefs = currentPrefs();
+    destFolder(prefs); // validate before doing any work
+    busy = true;
+    button.disabled = true;
+    clearLogLines();
+    try {
+      const { path, note } = await saveProcessed(file, prefs, file.name);
+      setStatus(`Saved to ${path}.${note}`);
+      uploadFileInput.value = "";
+    } finally {
+      busy = false;
+      button.disabled = false;
+    }
+  }
+
+  function sdFolder() {
+    const folder = sdFolderInput.value.trim().replace(/\/+$/, "") || "/";
+    if (!folder.startsWith("/") || folder.split("/").includes("..")) {
+      throw new Error("SD folder must be an absolute path like /Books.");
+    }
+    return folder;
+  }
+
+  async function listSdBooks() {
+    const folder = sdFolder();
+    setStatus(`Listing EPUBs in ${folder}…`);
+    const response = await fetch(`/api/files?path=${encodeURIComponent(folder)}`, { cache: "no-store" });
+    if (!response.ok) throw new Error(`Could not list ${folder} (HTTP ${response.status}). Check the folder exists.`);
+    const entries = await response.json();
+    sdResults.replaceChildren();
+    const addRow = (label, detail, buttonText, onClick) => {
+      const row = document.createElement("article");
+      row.className = "zl-result";
+      const title = document.createElement("div");
+      title.className = "zl-result-title";
+      title.textContent = label;
+      const details = document.createElement("div");
+      details.className = "zl-muted";
+      details.textContent = detail;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = buttonText;
+      button.addEventListener("click", () => onClick(button).catch((error) => setStatus(error.message, true)));
+      row.append(title, details, button);
+      sdResults.appendChild(row);
+    };
+    if (folder !== "/") {
+      const parent = folder.slice(0, folder.lastIndexOf("/")) || "/";
+      addRow("..", parent, "Open folder", async () => { sdFolderInput.value = parent; refreshOptionUi(); await listSdBooks(); });
+    }
+    const dirs = entries.filter((e) => e && e.isDirectory && e.name);
+    const epubs = entries.filter((e) => e && !e.isDirectory && e.name && (e.isEpub || /\.epub$/i.test(e.name)));
+    for (const dir of dirs) {
+      const target = folder === "/" ? `/${dir.name}` : `${folder}/${dir.name}`;
+      addRow(`${dir.name}/`, target, "Open folder", async () => { sdFolderInput.value = target; refreshOptionUi(); await listSdBooks(); });
+    }
+    for (const book of epubs) {
+      addRow(book.name, formatBytes(book.size), "Apply options", (button) => applyToSdBook(folder, book.name, button));
+    }
+    setStatus(epubs.length
+      ? `${epubs.length} EPUB${epubs.length === 1 ? "" : "s"} in ${folder}. Turn on the options above, then Apply.`
+      : `No EPUBs in ${folder}.`);
+  }
+
+  // Fix/optimize/rename a book that is already on the card, in place.
+  // Unlike a fresh download there is no fallback copy to save: on any
+  // failure the original on the card stays exactly as it was.
+  async function applyToSdBook(folder, name, button) {
+    const prefs = currentPrefs();
+    if (!prefs.optimize && !prefs.fixMetadata && !prefs.rename) {
+      throw new Error("Turn on at least one option above first (Optimize, Fix cover and details, or Rename).");
+    }
+    if (busy) throw new Error("Another book is still being saved. Wait for it to finish.");
+    const path = folder === "/" ? `/${name}` : `${folder}/${name}`;
+    busy = true;
+    button.disabled = true;
+    clearLogLines();
+    try {
+      setStatus(`Reading “${name}” from the SD card…`);
+      const response = await fetch(`/download?path=${encodeURIComponent(path)}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`Could not read ${path} from the reader (HTTP ${response.status}).`);
+      const file = new File([await response.blob()], name, { type: "application/epub+zip" });
+      const processed = await processEpub(file, prefs);
+      if (!processed.repaired && !prefs.optimize && processed.name === name) {
+        setStatus(`Nothing changed for “${name}”; the book on the card was left as it was.`);
+        return;
+      }
+      setStatus(`Writing “${processed.name}” back to ${folder}…`);
+      const saved = await uploadToReader(processed.file, folder, processed.name);
+      if (processed.name !== name) await deleteFromReader(path);
+      await listSdBooks().catch(() => { /* the save already succeeded */ });
+      setStatus(`Saved to ${saved}.`);
+    } finally {
+      busy = false;
       button.disabled = false;
     }
   }
@@ -357,6 +853,20 @@ CrossPoint.registerPlugin((container, api) => {
   $("next").addEventListener("click", async () => {
     try { await searchBooks(currentPage + 1); }
     catch (error) { setStatus(error.message || "Search failed.", true); }
+  });
+
+  $("upload").addEventListener("click", async (event) => {
+    try { await uploadLocalEpub(event.currentTarget); }
+    catch (error) { setStatus(error.message || "Upload failed.", true); }
+  });
+
+  $("sd-list").addEventListener("click", async () => {
+    try { await listSdBooks(); }
+    catch (error) { setStatus(error.message || "Could not list the SD card.", true); }
+  });
+
+  sdFolderInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") $("sd-list").click();
   });
 
   queryInput.addEventListener("keydown", (event) => {
