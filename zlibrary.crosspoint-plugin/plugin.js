@@ -69,6 +69,7 @@ CrossPoint.registerPlugin((container, api) => {
         <select data-role="language">
           <option value="">Any language</option>
           <option value="english">English</option>
+          <option value="indonesian">Indonesian</option>
           <option value="dutch">Dutch</option>
           <option value="german">German</option>
           <option value="french">French</option>
@@ -167,10 +168,11 @@ CrossPoint.registerPlugin((container, api) => {
   // Save options persist in this browser, like the companion app's prefs.
   // Everything that changes the book (or sends it to metadata.dev) is off
   // until the user turns it on.
-  const prefs = { dest: DEFAULT_DEST, optimize: false, quality: 85, fixMetadata: false, rename: false, sdFolder: "/Books" };
+  const prefs = { dest: DEFAULT_DEST, optimize: false, quality: 85, fixMetadata: false, rename: false, sdFolder: "/Books", language: "" };
   try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREFS_KEY) || "{}")); } catch (_) { /* defaults */ }
   destInput.value = prefs.dest;
   sdFolderInput.value = prefs.sdFolder;
+  languageInput.value = prefs.language || "";
   optimizeInput.checked = !!prefs.optimize;
   qualityInput.value = String(Math.max(30, Math.min(95, Number(prefs.quality) || 85)));
   fixMetadataInput.checked = !!prefs.fixMetadata;
@@ -183,7 +185,8 @@ CrossPoint.registerPlugin((container, api) => {
       quality: Number(qualityInput.value) || 85,
       fixMetadata: fixMetadataInput.checked,
       rename: renameInput.checked,
-      sdFolder: sdFolderInput.value.trim() || "/Books"
+      sdFolder: sdFolderInput.value.trim() || "/Books",
+      language: languageInput.value
     };
   }
 
@@ -192,7 +195,7 @@ CrossPoint.registerPlugin((container, api) => {
     qualityValue.textContent = qualityInput.value;
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(currentPrefs())); } catch (_) { /* convenience only */ }
   }
-  for (const input of [destInput, optimizeInput, qualityInput, fixMetadataInput, renameInput, sdFolderInput]) {
+  for (const input of [destInput, optimizeInput, qualityInput, fixMetadataInput, renameInput, sdFolderInput, languageInput]) {
     input.addEventListener("change", refreshOptionUi);
     input.addEventListener("input", refreshOptionUi);
   }
