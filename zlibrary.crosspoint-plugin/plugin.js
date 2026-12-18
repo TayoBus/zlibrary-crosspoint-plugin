@@ -162,6 +162,7 @@ CrossPoint.registerPlugin((container, api) => {
   let currentPage = 1;
   let lastQuery = "";
   let busy = false;
+  let stopBatch = false;
 
   baseInput.value = localStorage.getItem(BASE_KEY) || "";
 
@@ -802,7 +803,7 @@ CrossPoint.registerPlugin((container, api) => {
     if (!response.ok) throw new Error(`Could not list ${folder} (HTTP ${response.status}). Check the folder exists.`);
     const entries = await response.json();
     sdResults.replaceChildren();
-    const addRow = (label, detail, buttonText, onClick) => {
+    const addRow = (label, detail, buttonText, onClick, checkboxName) => {
       const row = document.createElement("article");
       row.className = "zl-result";
       const title = document.createElement("div");
@@ -815,7 +816,16 @@ CrossPoint.registerPlugin((container, api) => {
       button.type = "button";
       button.textContent = buttonText;
       button.addEventListener("click", () => onClick(button).catch((error) => setStatus(error.message, true)));
-      row.append(title, details, button);
+      if (checkboxName) {
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.className = "zl-sd-check";
+        check.value = checkboxName;
+        check.setAttribute("aria-label", `Select ${checkboxName} for batch`);
+        row.append(check, title, details, button);
+      } else {
+        row.append(title, details, button);
+      }
       sdResults.appendChild(row);
     };
     if (folder !== "/") {
@@ -828,8 +838,36 @@ CrossPoint.registerPlugin((container, api) => {
       const target = folder === "/" ? `/${dir.name}` : `${folder}/${dir.name}`;
       addRow(`${dir.name}/`, target, "Open folder", async () => { sdFolderInput.value = target; refreshOptionUi(); await listSdBooks(); });
     }
+    if (epubs.length > 1) {
+      const bar = document.createElement("div");
+      bar.className = "zl-row";
+      const selectAll = document.createElement("label");
+      selectAll.className = "zl-check";
+      const selectAllBox = document.createElement("input");
+      selectAllBox.type = "checkbox";
+      selectAllBox.addEventListener("change", () => {
+        for (const box of sdResults.querySelectorAll(".zl-sd-check")) box.checked = selectAllBox.checked;
+      });
+      selectAll.append(selectAllBox, document.createTextNode("Select all"));
+      const batchButton = document.createElement("button");
+      batchButton.type = "button";
+      batchButton.textContent = "Apply options to selected";
+      batchButton.addEventListener("click", () => {
+        const names = [...sdResults.querySelectorAll(".zl-sd-check:checked")].map((box) => box.value);
+        applyToSdBatch(folder, names, batchButton, stopButton)
+          .catch((error) => setStatus(error.message, true));
+      });
+      const stopButton = document.createElement("button");
+      stopButton.type = "button";
+      stopButton.textContent = "Stop after current book";
+      stopButton.hidden = true;
+      stopButton.addEventListener("click", () => { stopBatch = true; stopButton.disabled = true; });
+      bar.append(selectAll, batchButton, stopButton);
+      sdResults.appendChild(bar);
+    }
     for (const book of epubs) {
-      addRow(book.name, formatBytes(book.size), "Apply options", (button) => applyToSdBook(folder, book.name, button));
+      addRow(book.name, formatBytes(book.size), "Apply options",
+        (button) => applyToSdBook(folder, book.name, button), book.name);
     }
     setStatus(epubs.length
       ? `${epubs.length} EPUB${epubs.length === 1 ? "" : "s"} in ${folder}. Turn on the options above, then Apply.`
@@ -839,34 +877,90 @@ CrossPoint.registerPlugin((container, api) => {
   // Fix/optimize/rename a book that is already on the card, in place.
   // Unlike a fresh download there is no fallback copy to save: on any
   // failure the original on the card stays exactly as it was.
-  async function applyToSdBook(folder, name, button) {
-    const prefs = currentPrefs();
+  async function applyOneSdBook(folder, name, prefs) {
+    const path = folder === "/" ? `/${name}` : `${folder}/${name}`;
+    const response = await fetch(`/download?path=${encodeURIComponent(path)}`, { cache: "no-store" });
+    if (!response.ok) throw new Error(`Could not read ${path} from the reader (HTTP ${response.status}).`);
+    const file = new File([await response.blob()], name, { type: "application/epub+zip" });
+    const processed = await processEpub(file, prefs);
+    if (!processed.repaired && !prefs.optimize && processed.name === name) {
+      return { outcome: "unchanged" };
+    }
+    const saved = await uploadToReader(processed.file, folder, processed.name);
+    if (processed.name !== name) await deleteFromReader(path);
+    return { outcome: "saved", saved };
+  }
+
+  function requireSomeOption(prefs) {
     if (!prefs.optimize && !prefs.fixMetadata && !prefs.rename) {
       throw new Error("Turn on at least one option above first (Optimize, Fix cover and details, or Rename).");
     }
+  }
+
+  async function applyToSdBook(folder, name, button) {
+    const prefs = currentPrefs();
+    requireSomeOption(prefs);
     if (busy) throw new Error("Another book is still being saved. Wait for it to finish.");
-    const path = folder === "/" ? `/${name}` : `${folder}/${name}`;
     busy = true;
     button.disabled = true;
     clearLogLines();
     try {
       setStatus(`Reading “${name}” from the SD card…`);
-      const response = await fetch(`/download?path=${encodeURIComponent(path)}`, { cache: "no-store" });
-      if (!response.ok) throw new Error(`Could not read ${path} from the reader (HTTP ${response.status}).`);
-      const file = new File([await response.blob()], name, { type: "application/epub+zip" });
-      const processed = await processEpub(file, prefs);
-      if (!processed.repaired && !prefs.optimize && processed.name === name) {
+      const result = await applyOneSdBook(folder, name, prefs);
+      if (result.outcome === "unchanged") {
         setStatus(`Nothing changed for “${name}”; the book on the card was left as it was.`);
         return;
       }
-      setStatus(`Writing “${processed.name}” back to ${folder}…`);
-      const saved = await uploadToReader(processed.file, folder, processed.name);
-      if (processed.name !== name) await deleteFromReader(path);
       await listSdBooks().catch(() => { /* the save already succeeded */ });
-      setStatus(`Saved to ${saved}.`);
+      setStatus(`Saved to ${result.saved}.`);
     } finally {
       busy = false;
       button.disabled = false;
+    }
+  }
+
+  // Batch: same options applied to each selected book, one at a time.
+  // A failure on one book is logged and the queue moves on; the failed
+  // book stays untouched on the card.
+  async function applyToSdBatch(folder, names, button, stopButton) {
+    const prefs = currentPrefs();
+    requireSomeOption(prefs);
+    if (!names.length) throw new Error("Select at least one book first.");
+    if (busy) throw new Error("Another book is still being saved. Wait for it to finish.");
+    busy = true;
+    stopBatch = false;
+    button.disabled = true;
+    stopButton.hidden = false;
+    stopButton.disabled = false;
+    clearLogLines();
+    let saved = 0;
+    let unchanged = 0;
+    const failed = [];
+    try {
+      for (let i = 0; i < names.length; i++) {
+        if (stopBatch) {
+          logLine("BATCH", `Stopped before “${names[i]}”; ${names.length - i} book(s) not processed.`);
+          break;
+        }
+        setStatus(`Batch ${i + 1}/${names.length}: “${names[i]}”…`);
+        logLine("BATCH", `[${i + 1}/${names.length}] ${names[i]}`);
+        try {
+          const result = await applyOneSdBook(folder, names[i], prefs);
+          if (result.outcome === "saved") { saved++; logLine("BATCH", `saved to ${result.saved}`); }
+          else { unchanged++; logLine("BATCH", "nothing changed, left as it was"); }
+        } catch (error) {
+          failed.push(names[i]);
+          logLine("BATCH", `FAILED, left untouched: ${error.message || error}`);
+        }
+      }
+      await listSdBooks().catch(() => { /* the saves already succeeded */ });
+      setStatus(`Batch done: ${saved} saved, ${unchanged} unchanged` +
+        (failed.length ? `, ${failed.length} failed (${failed.join(", ")}). See log.` : "."),
+        failed.length > 0);
+    } finally {
+      busy = false;
+      button.disabled = false;
+      stopButton.hidden = true;
     }
   }
 
