@@ -537,11 +537,15 @@ CrossPoint.registerPlugin((container, api) => {
     if (file.size > METADATA_LIMIT) return skip("Too large for metadata.dev (30 MB limit)");
     setStatus("Fixing cover and details via metadata.dev…");
     try {
+      // Generous timeout: identifying a book the service has never seen
+      // can take minutes (measured 309 s for one cold book, ~1 s once
+      // cached), so the companion app's 90 s would abort exactly the
+      // books that need repair most. The status line shows the wait.
       const response = await fetchWithTimeout(METADATA_API, {
         method: "POST",
         headers: { "Content-Type": "application/epub+zip" },
         body: file
-      }, 90000);
+      }, 360000);
       if (!response.ok) {
         return skip(response.status === 404
           ? "metadata.dev couldn't identify this book"
