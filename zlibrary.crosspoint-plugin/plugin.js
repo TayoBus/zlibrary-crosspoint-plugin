@@ -139,6 +139,7 @@ CrossPoint.registerPlugin((container, api) => {
       <div data-role="sd-results"></div>
     </div>
     <div data-role="status" class="zl-status" role="status" aria-live="polite"></div>
+    <button data-role="cancel-repair" type="button" hidden>Cancel metadata fix</button>
     <pre data-role="log" class="zl-log" hidden></pre>
     <div data-role="results"></div>
   `;
@@ -164,6 +165,9 @@ CrossPoint.registerPlugin((container, api) => {
   const sdFolderInput = $("sd-folder");
   const sdResults = $("sd-results");
   const logBox = $("log");
+  const cancelRepairButton = $("cancel-repair");
+  let repairAbort = null;
+  cancelRepairButton.addEventListener("click", () => { if (repairAbort) repairAbort.abort(); });
   let currentPage = 1;
   let lastQuery = "";
   let busy = false;
@@ -199,10 +203,13 @@ CrossPoint.registerPlugin((container, api) => {
   function refreshOptionUi() {
     qualityRow.hidden = !optimizeInput.checked;
     qualityValue.textContent = qualityInput.value;
+  }
+  function savePrefs() {
+    refreshOptionUi();
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(currentPrefs())); } catch (_) { /* convenience only */ }
   }
   for (const input of [destInput, optimizeInput, qualityInput, fixMetadataInput, renameInput, sdFolderInput, languageInput]) {
-    input.addEventListener("change", refreshOptionUi);
+    input.addEventListener("change", savePrefs);
     input.addEventListener("input", refreshOptionUi);
   }
   refreshOptionUi();
@@ -455,13 +462,19 @@ CrossPoint.registerPlugin((container, api) => {
     return new DOMParser().parseFromString(String(html), "text/html").body.textContent;
   }
 
-  async function fetchWithTimeout(url, options, ms) {
+  async function fetchWithTimeout(url, options, ms, externalSignal) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ms);
+    const onAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener("abort", onAbort, { once: true });
+    }
     try {
       return await fetch(url, { ...options, signal: controller.signal });
     } finally {
       clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
     }
   }
 
@@ -579,8 +592,13 @@ CrossPoint.registerPlugin((container, api) => {
   // Returns the repaired file, or null (reason logged) to carry on as-is.
   async function repairEpub(file) {
     const skip = (why) => { logLine("INFO", `${why}; saved with its own cover and details.`); return null; };
-    if (file.size > METADATA_LIMIT) return skip("Too large for metadata.dev (30 MB limit)");
-    setStatus("Fixing cover and details via metadata.dev…");
+    if (file.size >= METADATA_LIMIT) return skip("Too large for metadata.dev (30 MB limit)");
+    const startedAt = Date.now();
+    const tick = () => setStatus(`Fixing cover and details via metadata.dev… ${Math.round((Date.now() - startedAt) / 1000)}s (a first-time identification can take minutes; keep this tab in front)`);
+    tick();
+    const ticker = setInterval(tick, 5000);
+    repairAbort = new AbortController();
+    cancelRepairButton.hidden = false;
     try {
       // Generous timeout: identifying a book the service has never seen
       // can take minutes (measured 309 s for one cold book, ~1 s once
@@ -590,7 +608,7 @@ CrossPoint.registerPlugin((container, api) => {
         method: "POST",
         headers: { "Content-Type": "application/epub+zip" },
         body: file
-      }, 360000);
+      }, 360000, repairAbort.signal);
       if (!response.ok) {
         return skip(response.status === 404
           ? "metadata.dev couldn't identify this book"
@@ -610,7 +628,13 @@ CrossPoint.registerPlugin((container, api) => {
       for (const note of report.notes || []) logLine("INFO", String(note));
       return new File([fixed], file.name, { type: "application/epub+zip", lastModified: file.lastModified });
     } catch (error) {
-      return skip(`Couldn't reach metadata.dev (${error.message || error})`);
+      return skip(repairAbort && repairAbort.signal.aborted
+        ? "Metadata fix cancelled"
+        : `Couldn't reach metadata.dev (${error.message || error})`);
+    } finally {
+      clearInterval(ticker);
+      repairAbort = null;
+      cancelRepairButton.hidden = true;
     }
   }
 
@@ -655,10 +679,42 @@ CrossPoint.registerPlugin((container, api) => {
     }
   }
 
-  async function uploadToReader(file, folder, name) {
+  function joinPath(folder, name) {
+    return folder === "/" ? `/${name}` : `${folder}/${name}`;
+  }
+
+  // FAT is case-insensitive, and a repair forces the canonical
+  // "Title - Author.epub" name, so a different edition already on the
+  // card can collide with the book being saved. Never overwrite another
+  // book: pick "Name (2).epub" instead. keepName is the in-place source
+  // file, which may be overwritten (same book, possibly new case).
+  async function uniqueName(folder, name, keepName) {
+    if (keepName && name.toLowerCase() === keepName.toLowerCase()) return name;
+    let existing;
+    try {
+      const response = await fetch(`/api/files?path=${encodeURIComponent(folder)}`, { cache: "no-store" });
+      if (!response.ok) return name;
+      const entries = await response.json();
+      existing = new Set(entries.filter((e) => e && e.name).map((e) => e.name.toLowerCase()));
+    } catch (_) {
+      return name; // listing failed; do not block the save on it
+    }
+    if (!existing.has(name.toLowerCase())) return name;
+    const stem = name.replace(/\.epub$/i, "");
+    for (let n = 2; ; n++) {
+      const candidate = `${stem} (${n}).epub`;
+      if (!existing.has(candidate.toLowerCase())) {
+        logLine("INFO", `“${name}” already exists in ${folder}; saving as “${candidate}” instead of overwriting it.`);
+        return candidate;
+      }
+    }
+  }
+
+  async function uploadToReader(file, folder, name, keepName) {
     await ensureFolder(folder);
+    const finalName = await uniqueName(folder, name, keepName);
     const form = new FormData();
-    form.append("file", file, name);
+    form.append("file", file, finalName);
     const response = await fetch(`/upload?path=${encodeURIComponent(folder)}&overwrite=1`, {
       method: "POST",
       body: form
@@ -667,7 +723,7 @@ CrossPoint.registerPlugin((container, api) => {
       const detail = (await response.text().catch(() => "")).trim();
       throw new Error(detail || `Upload to the reader failed (HTTP ${response.status}).`);
     }
-    return folder === "/" ? `/${name}` : `${folder}/${name}`;
+    return joinPath(folder, finalName);
   }
 
   // Process per the save options, then write the result to the SD card.
@@ -695,18 +751,23 @@ CrossPoint.registerPlugin((container, api) => {
     // into the browser for processing: api.relay caps bodies at 64 KB and
     // api.writeFile at 256 KB, so the SD card is the only way to get a
     // whole EPUB into the browser and back out again.
-    if (api.dir) return `${String(api.dir).replace(/\/+$/, "")}/staging.epub`;
-    return `${destFolder(prefs)}/zlibrary-staging.epub`;
+    const unique = (crypto.randomUUID && crypto.randomUUID()) ||
+      `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    if (api.dir) return `${String(api.dir).replace(/\/+$/, "")}/staging-${unique}.epub`;
+    return `${destFolder(prefs)}/zlibrary-staging-${unique}.epub`;
   }
 
   async function deleteFromReader(path) {
     try {
-      await fetch("/delete", {
+      const response = await fetch("/delete", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ path }).toString()
       });
-    } catch (_) { /* a leftover staging file is harmless; next run replaces it */ }
+      return response.ok;
+    } catch (_) {
+      return false;
+    }
   }
 
   async function downloadBook(book, button) {
@@ -737,7 +798,7 @@ CrossPoint.registerPlugin((container, api) => {
       if (!needsProcessing) {
         // Fast path, unchanged: the reader downloads straight to the SD
         // card and the book never passes through this browser.
-        const destination = `${folder}/${fileName}`;
+        const destination = joinPath(folder, await uniqueName(folder, fileName));
         setStatus(`Downloading “${book.title}” to the reader…`);
         const result = await api.fetchToSd(downloadUrl.href, destination, {
           "User-Agent": "CrossPoint-ZLibrary/0.2"
@@ -751,6 +812,8 @@ CrossPoint.registerPlugin((container, api) => {
       // Processing path: stage on the SD card, read back into the browser,
       // repair/optimize/rename here, upload the final file, drop staging.
       const staging = stagingPath(prefs);
+      let downloaded = false;
+      let saved = false;
       try {
         setStatus(`Downloading “${book.title}” to the reader…`);
         const result = await api.fetchToSd(downloadUrl.href, staging, {
@@ -759,13 +822,20 @@ CrossPoint.registerPlugin((container, api) => {
         if (result.status < 200 || result.status >= 300 || result.complete === false) {
           throw new Error(result.error || `Download failed (HTTP ${result.status || "?"}).`);
         }
+        downloaded = true;
         const response = await fetch(`/download?path=${encodeURIComponent(staging)}`, { cache: "no-store" });
         if (!response.ok) throw new Error(`Could not read the downloaded book back from the reader (HTTP ${response.status}).`);
         const file = new File([await response.blob()], fileName, { type: "application/epub+zip" });
         const { path, note } = await saveProcessed(file, prefs, fileName);
+        saved = true;
         setStatus(`Saved to ${path}.${note}`);
+      } catch (error) {
+        if (downloaded && !saved) {
+          logLine("ERROR", `The downloaded book is kept at ${staging} on the SD card; move or rename it in the File Manager.`);
+        }
+        throw error;
       } finally {
-        await deleteFromReader(staging);
+        if (saved || !downloaded) await deleteFromReader(staging);
       }
     } finally {
       busy = false;
@@ -840,7 +910,7 @@ CrossPoint.registerPlugin((container, api) => {
     const dirs = entries.filter((e) => e && e.isDirectory && e.name);
     const epubs = entries.filter((e) => e && !e.isDirectory && e.name && (e.isEpub || /\.epub$/i.test(e.name)));
     for (const dir of dirs) {
-      const target = folder === "/" ? `/${dir.name}` : `${folder}/${dir.name}`;
+      const target = joinPath(folder, dir.name);
       addRow(`${dir.name}/`, target, "Open folder", async () => { sdFolderInput.value = target; refreshOptionUi(); await listSdBooks(); });
     }
     if (epubs.length > 1) {
@@ -883,7 +953,7 @@ CrossPoint.registerPlugin((container, api) => {
   // Unlike a fresh download there is no fallback copy to save: on any
   // failure the original on the card stays exactly as it was.
   async function applyOneSdBook(folder, name, prefs) {
-    const path = folder === "/" ? `/${name}` : `${folder}/${name}`;
+    const path = joinPath(folder, name);
     const response = await fetch(`/download?path=${encodeURIComponent(path)}`, { cache: "no-store" });
     if (!response.ok) throw new Error(`Could not read ${path} from the reader (HTTP ${response.status}).`);
     const file = new File([await response.blob()], name, { type: "application/epub+zip" });
@@ -891,8 +961,13 @@ CrossPoint.registerPlugin((container, api) => {
     if (!processed.repaired && !prefs.optimize && processed.name === name) {
       return { outcome: "unchanged" };
     }
-    const saved = await uploadToReader(processed.file, folder, processed.name);
-    if (processed.name !== name) await deleteFromReader(path);
+    const saved = await uploadToReader(processed.file, folder, processed.name, name);
+    const savedName = saved.slice(saved.lastIndexOf("/") + 1);
+    if (savedName.toLowerCase() !== name.toLowerCase()) {
+      if (!await deleteFromReader(path)) {
+        logLine("WARN", `Saved as “${savedName}”, but the old file “${name}” could not be deleted; remove it in the File Manager.`);
+      }
+    }
     return { outcome: "saved", saved };
   }
 
