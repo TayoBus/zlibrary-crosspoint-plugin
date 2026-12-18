@@ -17,10 +17,15 @@ CrossPoint.registerPlugin((container, api) => {
     .zl-wrap { font: inherit; max-width: 760px; margin: 0 auto; padding: 1rem; }
     .zl-wrap h2 { margin: 0 0 .4rem; }
     .zl-muted { opacity: .75; font-size: .92em; }
-    .zl-row { display: flex; gap: .55rem; flex-wrap: wrap; margin: .65rem 0; }
+    .zl-row { display: flex; gap: .55rem; flex-wrap: wrap; align-items: flex-end; margin: .65rem 0; }
     .zl-row label { display: block; flex: 1 1 220px; }
-    .zl-row input { box-sizing: border-box; width: 100%; padding: .55rem; }
-    .zl-row button, .zl-result button { padding: .5rem .75rem; }
+    .zl-row input:not([type="checkbox"]) { box-sizing: border-box; width: 100%; padding: .55rem; }
+    .zl-row button, .zl-result button { padding: .5rem .75rem; flex: none; }
+    .zl-batch-bar { display: flex; gap: .8rem; flex-wrap: wrap; align-items: center; margin: .65rem 0; }
+    .zl-batch-bar label { display: inline-flex; gap: .45rem; align-items: center; margin: 0; }
+    .zl-sd-check { width: 1.15rem; height: 1.15rem; margin: 0 .5rem 0 0; vertical-align: -.15rem; }
+    .zl-result .zl-sd-check + .zl-result-title { display: inline; }
+    .zl-result .zl-sd-check ~ .zl-muted, .zl-result .zl-sd-check ~ button { margin-left: 1.7rem; }
     .zl-status { min-height: 1.4em; margin: .7rem 0; }
     .zl-result { border-top: 1px solid #8886; padding: .7rem 0; }
     .zl-result-title { font-weight: 600; }
@@ -840,7 +845,7 @@ CrossPoint.registerPlugin((container, api) => {
     }
     if (epubs.length > 1) {
       const bar = document.createElement("div");
-      bar.className = "zl-row";
+      bar.className = "zl-batch-bar";
       const selectAll = document.createElement("label");
       selectAll.className = "zl-check";
       const selectAllBox = document.createElement("input");
