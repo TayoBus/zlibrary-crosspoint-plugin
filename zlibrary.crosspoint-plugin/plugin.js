@@ -475,7 +475,7 @@ CrossPoint.registerPlugin((container, api) => {
   // screen size and quality settings, plus plain-text log helpers. On a
   // page that already provides them (the File Manager), the page's own
   // settings and log win and nothing is reloaded.
-  async function ensureEpubTools(quality) {
+  async function ensureEpubTools(quality, needOptimizer = true) {
     let profile = { width: 480, height: 800 }; // X4 / Sticky; X3 below
     let embeddedFonts = false;
     try {
@@ -522,10 +522,46 @@ CrossPoint.registerPlugin((container, api) => {
     setGlobal("exportLogToFile", () => {}, true);
 
     if (typeof JSZip === "undefined") await loadScriptOnce("/js/jszip.min.js");
-    if (typeof convertEpubFile === "undefined") await loadScriptOnce("/js/epub-optimizer.js");
     if (typeof convertEpubFile === "undefined") {
+      // Older firmware may not serve the optimizer as its own file.
+      // Optimize needs it; fix/rename do not (see metadataFilename).
+      try { await loadScriptOnce("/js/epub-optimizer.js"); } catch (_) { /* handled below */ }
+    }
+    if (needOptimizer && typeof convertEpubFile === "undefined") {
       throw new Error("This firmware does not provide the EPUB optimizer (/js/epub-optimizer.js). Turn off Optimize EPUB to save the original.");
     }
+  }
+
+  // "Title - Author.epub" from the book's OPF. Uses the firmware
+  // optimizer's helper when present, else parses the OPF with JSZip
+  // alone so fix/rename still work on firmware without the optimizer.
+  async function metadataFilename(file) {
+    if (typeof getMetadataFilenameForEpub === "function") {
+      return getMetadataFilenameForEpub(file);
+    }
+    if (typeof JSZip === "undefined") return "";
+    const zip = await JSZip.loadAsync(file);
+    let opfPath = null;
+    const container = zip.file("META-INF/container.xml");
+    if (container) {
+      const match = (await container.async("string")).match(/<rootfile[^>]+full-path=["']([^"']+)["']/i);
+      if (match && zip.file(match[1])) opfPath = match[1];
+    }
+    if (!opfPath) opfPath = Object.keys(zip.files).find((p) => p.toLowerCase().endsWith(".opf"));
+    if (!opfPath) return "";
+    const doc = new DOMParser().parseFromString(await zip.file(opfPath).async("string"), "application/xml");
+    if (doc.querySelector("parsererror")) return "";
+    const title = doc.getElementsByTagNameNS("*", "title")[0]?.textContent?.trim() || "";
+    const creators = Array.from(doc.getElementsByTagNameNS("*", "creator"));
+    const role = (el) => (el.getAttribute("role") || el.getAttribute("opf:role") || "").toLowerCase();
+    const authorEl = creators.find((el) => role(el) === "aut") || creators.find((el) => !role(el)) || creators[0];
+    const author = authorEl?.textContent?.trim() || authorEl?.getAttribute("opf:file-as") || "";
+    const clean = (v) => String(v).replace(/[<>:\"/\\|?*\x00-\x1F]/g, " ").replace(/\s+/g, " ").replace(/^[. ]+|[. ]+$/g, "").trim();
+    const cleanTitle = clean(title);
+    if (!cleanTitle) return "";
+    let base = author && clean(author) ? `${cleanTitle} - ${clean(author)}` : cleanTitle;
+    if (base.length > 180) base = base.substring(0, 180).replace(/\s+\S*$/g, "").trim() || base.substring(0, 180).trim();
+    return `${base}.epub`;
   }
 
   // metadata.dev identifies the book and rewrites its cover, title, author,
@@ -577,7 +613,7 @@ CrossPoint.registerPlugin((container, api) => {
     }
     let name = file.name;
     if (prefs.optimize || prefs.rename || repaired) {
-      await ensureEpubTools(prefs.quality);
+      await ensureEpubTools(prefs.quality, prefs.optimize);
     }
     if (prefs.optimize) {
       setStatus(`Optimizing “${file.name}” for your reader…`);
@@ -587,9 +623,9 @@ CrossPoint.registerPlugin((container, api) => {
     }
     // A repaired book has a trustworthy title and author, so it is named
     // after them even without the rename option (companion-app behavior).
-    if ((prefs.rename || repaired) && typeof getMetadataFilenameForEpub === "function") {
+    if (prefs.rename || repaired) {
       try {
-        const metadataName = await getMetadataFilenameForEpub(file);
+        const metadataName = await metadataFilename(file);
         if (metadataName) name = metadataName;
       } catch (_) { /* keep the current name */ }
     }
