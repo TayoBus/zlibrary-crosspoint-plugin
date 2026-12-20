@@ -30,6 +30,7 @@ CrossPoint.registerPlugin((container, api) => {
     .zl-result { border-top: 1px solid #8886; padding: .7rem 0; }
     .zl-result-title { font-weight: 600; }
     .zl-actions { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; margin-top: .45rem; }
+    .zl-pagination { align-items: center; }
     .zl-options { border-top: 1px solid #8886; margin-top: .8rem; padding-top: .4rem; }
     .zl-options h3 { margin: .4rem 0; font-size: 1em; }
     .zl-check { display: flex; gap: .55rem; align-items: flex-start; margin: .55rem 0; }
@@ -88,7 +89,11 @@ CrossPoint.registerPlugin((container, api) => {
         </select>
       </label>
     </div>
-    <div class="zl-row">
+    <div data-role="status" class="zl-status" role="status" aria-live="polite"></div>
+    <button data-role="cancel-repair" type="button" hidden>Cancel metadata fix</button>
+    <pre data-role="log" class="zl-log" hidden></pre>
+    <div data-role="results"></div>
+    <div class="zl-row zl-pagination">
       <button data-role="previous" type="button" disabled>Previous page</button>
       <span data-role="page" class="zl-muted">Page 1</span>
       <button data-role="next" type="button" disabled>Next page</button>
@@ -139,10 +144,6 @@ CrossPoint.registerPlugin((container, api) => {
       <p class="zl-muted">Applies the options above in place: the book is read into this browser, processed, and written back over itself (renamed too, when the options say so). If processing fails, the book on the card is left untouched.</p>
       <div data-role="sd-results"></div>
     </div>
-    <div data-role="status" class="zl-status" role="status" aria-live="polite"></div>
-    <button data-role="cancel-repair" type="button" hidden>Cancel metadata fix</button>
-    <pre data-role="log" class="zl-log" hidden></pre>
-    <div data-role="results"></div>
   `;
   container.appendChild(root);
 
