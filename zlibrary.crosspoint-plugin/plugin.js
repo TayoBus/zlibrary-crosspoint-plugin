@@ -29,6 +29,7 @@ CrossPoint.registerPlugin((container, api) => {
     .zl-status { min-height: 1.4em; margin: .7rem 0; }
     .zl-result { border-top: 1px solid #8886; padding: .7rem 0; }
     .zl-result-title { font-weight: 600; }
+    .zl-actions { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; margin-top: .45rem; }
     .zl-options { border-top: 1px solid #8886; margin-top: .8rem; padding-top: .4rem; }
     .zl-options h3 { margin: .4rem 0; font-size: 1em; }
     .zl-check { display: flex; gap: .55rem; align-items: flex-start; margin: .55rem 0; }
@@ -418,7 +419,27 @@ CrossPoint.registerPlugin((container, api) => {
       button.type = "button";
       button.textContent = "Download EPUB";
       button.addEventListener("click", () => downloadBook(book, button).catch((error) => setStatus(error.message, true)));
-      row.append(title, details, button);
+      const actions = document.createElement("div");
+      actions.className = "zl-actions";
+      actions.appendChild(button);
+      // Book page on the service itself, for reviewing cover, description
+      // and edition details before downloading. Prefer a URL from the API
+      // response when it stays on the same origin; otherwise build the
+      // canonical /book/{id}/{hash} path.
+      let pageUrl = null;
+      try {
+        const candidate = new URL(book.href || book.url || `/book/${encodeURIComponent(book.id)}/${encodeURIComponent(book.hash)}`, `${session.base}/`);
+        if (candidate.origin === new URL(session.base).origin) pageUrl = candidate.href;
+      } catch (_) { /* no link rather than a wrong one */ }
+      if (pageUrl) {
+        const link = document.createElement("a");
+        link.href = pageUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open on web ↗";
+        actions.appendChild(link);
+      }
+      row.append(title, details, actions);
       results.appendChild(row);
     }
   }
