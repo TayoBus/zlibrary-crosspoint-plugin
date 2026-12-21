@@ -121,7 +121,7 @@ CrossPoint.registerPlugin((container, api) => {
       <label class="zl-check">
         <input data-role="fix-metadata" type="checkbox">
         <span>Fix cover and details
-          <span class="zl-muted">Uploads the whole book to metadata.dev to repair its cover, title, author, description and series (30 MB limit). The book's text is not touched. Off unless you turn it on.</span>
+          <span class="zl-muted">Uploads the whole book to metadata.dev to repair its cover, title, author, description and series (30 MB limit; larger books are optimized first to fit). The book's text is not touched. Off unless you turn it on.</span>
         </span>
       </label>
       <label class="zl-check">
@@ -690,7 +690,28 @@ CrossPoint.registerPlugin((container, api) => {
   }
 
   async function processEpub(file, prefs) {
+    const optimize = async (input) => {
+      setStatus(`Optimizing “${input.name}” for your reader…`);
+      const blob = await convertEpubFile(input, (percent) =>
+        setStatus(`Optimizing “${input.name}”… ${Math.round(percent)}%`));
+      return new File([blob], input.name, { type: "application/epub+zip", lastModified: input.lastModified });
+    };
     let repaired = false;
+    let preOptimized = false;
+    // metadata.dev rejects books at its 30 MB limit, so a large book is
+    // optimized first to shrink under it, even when the Optimize toggle
+    // is off; without that the repair could never run on such books.
+    if (prefs.fixMetadata && file.size >= METADATA_LIMIT) {
+      logLine("INFO", `Book is ${formatBytes(file.size)}, over metadata.dev's 30 MB limit; optimizing first to shrink it.`);
+      try {
+        await ensureEpubTools(prefs.quality, true);
+        file = await optimize(file);
+        preOptimized = true;
+        logLine("INFO", `Optimized to ${formatBytes(file.size)}${file.size >= METADATA_LIMIT ? ", still over the limit; repair will be skipped" : ""}.`);
+      } catch (error) {
+        logLine("WARN", `Pre-optimize failed (${error.message || error}); repair will be skipped for this book.`);
+      }
+    }
     if (prefs.fixMetadata) {
       const fixed = await repairEpub(file);
       if (fixed) { file = fixed; repaired = true; }
@@ -699,11 +720,10 @@ CrossPoint.registerPlugin((container, api) => {
     if (prefs.optimize || prefs.rename || repaired) {
       await ensureEpubTools(prefs.quality, prefs.optimize);
     }
-    if (prefs.optimize) {
-      setStatus(`Optimizing “${file.name}” for your reader…`);
-      const blob = await convertEpubFile(file, (percent) =>
-        setStatus(`Optimizing “${file.name}”… ${Math.round(percent)}%`));
-      file = new File([blob], file.name, { type: "application/epub+zip", lastModified: file.lastModified });
+    // Optimize after repair so a replaced cover is fitted too; skip only
+    // when the pre-optimize already ran and repair changed nothing.
+    if (prefs.optimize && !(preOptimized && !repaired)) {
+      file = await optimize(file);
     }
     // A repaired book has a trustworthy title and author, so it is named
     // after them even without the rename option (companion-app behavior).
@@ -713,7 +733,7 @@ CrossPoint.registerPlugin((container, api) => {
         if (metadataName) name = metadataName;
       } catch (_) { /* keep the current name */ }
     }
-    return { file, name, repaired };
+    return { file, name, repaired, optimized: preOptimized || prefs.optimize };
   }
 
   async function ensureFolder(folder) {
@@ -1016,7 +1036,7 @@ CrossPoint.registerPlugin((container, api) => {
     if (!response.ok) throw new Error(`Could not read ${path} from the reader (HTTP ${response.status}).`);
     const file = new File([await response.blob()], name, { type: "application/epub+zip" });
     const processed = await processEpub(file, prefs);
-    if (!processed.repaired && !prefs.optimize && processed.name === name) {
+    if (!processed.repaired && !processed.optimized && processed.name === name) {
       return { outcome: "unchanged" };
     }
     const saved = await uploadToReader(processed.file, folder, processed.name, name);
