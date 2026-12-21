@@ -64,6 +64,7 @@ CrossPoint.registerPlugin((container, api) => {
       <button data-role="signin">Sign in</button>
       <button data-role="signout" type="button">Forget session</button>
     </div>
+    <p data-role="quota" class="zl-muted" hidden></p>
     <p class="zl-muted">The plugin does not save credentials. You may instead add a local credentials.json file; that file is plaintext on the SD card. The session stays in this browser tab.</p>
     <div class="zl-row">
       <label>Search books
@@ -154,6 +155,7 @@ CrossPoint.registerPlugin((container, api) => {
   const queryInput = $("query");
   const languageInput = $("language");
   const status = $("status");
+  const quotaLabel = $("quota");
   const results = $("results");
   const pageLabel = $("page");
   const destInput = $("dest");
@@ -303,6 +305,32 @@ CrossPoint.registerPlugin((container, api) => {
     return (data && (data.error || data.message || (data.response && data.response.message))) || fallback;
   }
 
+  // Remaining daily downloads from the account profile. Best effort:
+  // any failure just hides the line and returns null.
+  async function refreshQuota(session) {
+    try {
+      const data = await relayJson("GET", `${session.base}/eapi/user/profile`, {
+        "Accept": "application/json",
+        "Cookie": cookieHeader(session),
+        "User-Agent": "CrossPoint-ZLibrary/0.2"
+      }, undefined, "Profile");
+      const user = data.user || data.response?.user || {};
+      const today = Number(user.downloads_today ?? user.dailyDownloadsCount);
+      const limit = Number(user.downloads_limit ?? user.dailyDownloadLimit);
+      if (!Number.isFinite(today) || !Number.isFinite(limit) || limit <= 0) {
+        quotaLabel.hidden = true;
+        return null;
+      }
+      const left = Math.max(0, limit - today);
+      quotaLabel.textContent = `Downloads today: ${today} of ${limit} (${left} left)${user.isPremium ? " · premium" : ""}.`;
+      quotaLabel.hidden = false;
+      return left;
+    } catch (_) {
+      quotaLabel.hidden = true;
+      return null;
+    }
+  }
+
   async function relayJson(method, url, headers, body, context) {
     const response = await api.relay(method, url, headers, body);
     if (response.status < 200 || response.status >= 300) {
@@ -369,6 +397,7 @@ CrossPoint.registerPlugin((container, api) => {
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
     passwordInput.value = "";
     setStatus("Signed in for this browser tab. Search for a book to continue.");
+    refreshQuota(session);
   }
 
   async function searchBooks(page = 1) {
@@ -810,7 +839,12 @@ CrossPoint.registerPlugin((container, api) => {
         "User-Agent": "CrossPoint-ZLibrary/0.2"
       }, undefined, "Preparing download");
       const link = data.file?.downloadLink || data.downloadLink || data.url || data.link;
-      if (!link) throw new Error(apiError(data, "The service did not return a download link."));
+      if (!link) {
+        const left = await refreshQuota(session);
+        throw new Error(apiError(data, left === 0
+          ? "Daily download limit reached. Try again tomorrow."
+          : `The service did not return a download link${left != null ? ` (${left} downloads left today)` : ""}.`));
+      }
 
       const downloadUrl = new URL(link, `${session.base}/`);
       if (downloadUrl.protocol !== "https:" || downloadUrl.username || downloadUrl.password) {
@@ -829,6 +863,7 @@ CrossPoint.registerPlugin((container, api) => {
           throw new Error(result.error || `Download failed (HTTP ${result.status || "?"}).`);
         }
         setStatus(`Saved to ${destination}.`);
+        refreshQuota(session);
         return;
       }
       // Processing path: stage on the SD card, read back into the browser,
@@ -851,6 +886,7 @@ CrossPoint.registerPlugin((container, api) => {
         const { path, note } = await saveProcessed(file, prefs, fileName);
         saved = true;
         setStatus(`Saved to ${path}.${note}`);
+        refreshQuota(session);
       } catch (error) {
         if (downloaded && !saved) {
           logLine("ERROR", `The downloaded book is kept at ${staging} on the SD card; move or rename it in the File Manager.`);
@@ -1075,6 +1111,7 @@ CrossPoint.registerPlugin((container, api) => {
     sessionStorage.removeItem(SESSION_KEY);
     passwordInput.value = "";
     results.replaceChildren();
+    quotaLabel.hidden = true;
     setStatus("Forgot the session for this tab.");
   });
 
@@ -1113,4 +1150,6 @@ CrossPoint.registerPlugin((container, api) => {
   });
 
   loadLocalCredentials();
+  const existingSession = readSession();
+  if (existingSession) refreshQuota(existingSession);
 });
