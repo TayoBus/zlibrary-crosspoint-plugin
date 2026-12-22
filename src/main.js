@@ -359,7 +359,12 @@ CrossPoint.registerPlugin((container, api) => {
       throw new Error(`Could not read ${path} from the reader (HTTP ${response.status}).`);
     const file = new File([await response.blob()], name, { type: "application/epub+zip" });
     const processed = await processEpub(file, prefs);
-    if (!processed.repaired && !processed.optimized && processed.name === name) {
+    if (
+      !processed.repaired &&
+      !processed.optimized &&
+      !processed.romanized &&
+      processed.name === name
+    ) {
       return { outcome: "unchanged" };
     }
     const saved = await uploadToReader(processed.file, folder, processed.name, name);

@@ -1,4 +1,5 @@
 import { METADATA_API, METADATA_LIMIT } from "./constants.js";
+import { hasCjk, romanizeAuthor } from "./romanize.js";
 import { escapeHtml, formatBytes, plainText } from "./util.js";
 
 /**
@@ -58,7 +59,7 @@ export function createEpub(ctx) {
     let profile = { width: 480, height: 800 }; // X4 / Sticky; X3 below
     let embeddedFonts = false;
     try {
-      const response = await fetchWithTimeout("/api/els.status", {}, 6000);
+      const response = await fetchWithTimeout("/api/status", {}, 6000);
       if (response.ok) {
         const data = await response.json();
         if (data.device === "X3") profile = { width: 528, height: 792 };
@@ -183,6 +184,87 @@ export function createEpub(ctx) {
     return `${base}.epub`;
   }
 
+  // Readers without CJK glyphs show a CJK dc:creator as boxes, and
+  // metadata.dev often returns the author in CJK (太宰治), so a CJK
+  // creator is rewritten in Latin letters in the OPF itself. The
+  // original stays in opf:file-as. Runs whenever the book is processed,
+  // whatever options are on; a name that cannot be romanized is left
+  // alone. Returns { file, changed }.
+  async function romanizeCreators(file) {
+    if (typeof JSZip === "undefined") return { file, changed: false };
+    const zip = await JSZip.loadAsync(file);
+    let opfPath = null;
+    const container = zip.file("META-INF/container.xml");
+    if (container) {
+      const match = (await container.async("string")).match(
+        /<rootfile[^>]+full-path=["']([^"']+)["']/i,
+      );
+      if (match && zip.file(match[1])) opfPath = match[1];
+    }
+    if (!opfPath) opfPath = Object.keys(zip.files).find((p) => p.toLowerCase().endsWith(".opf"));
+    if (!opfPath) return { file, changed: false };
+    const doc = new DOMParser().parseFromString(
+      await zip.file(opfPath).async("string"),
+      "application/xml",
+    );
+    if (doc.querySelector("parsererror")) return { file, changed: false };
+    let changed = false;
+    for (const creator of Array.from(doc.getElementsByTagNameNS("*", "creator"))) {
+      const original = creator.textContent.trim();
+      if (!hasCjk(original)) continue;
+      const latin = romanizeAuthor(original);
+      if (!latin) {
+        logLine("INFO", `Author “${original}” is in CJK and could not be romanized; left as-is.`);
+        continue;
+      }
+      creator.textContent = latin;
+      if (!creator.getAttribute("opf:file-as")) {
+        // opf:file-as needs its namespace declared or the OPF stops
+        // being well-formed XML for strict parsers.
+        if (!doc.documentElement.getAttribute("xmlns:opf")) {
+          doc.documentElement.setAttribute("xmlns:opf", "http://www.idpf.org/2007/opf");
+        }
+        creator.setAttribute("opf:file-as", original);
+      }
+      const id = creator.getAttribute("id");
+      if (id) {
+        for (const meta of Array.from(doc.getElementsByTagNameNS("*", "meta"))) {
+          if (
+            meta.getAttribute("refines") === `#${id}` &&
+            meta.getAttribute("property") === "file-as"
+          ) {
+            meta.textContent = latin;
+          }
+        }
+      }
+      logLine("FIX", `author: ${original} → ${latin} (romanized for readers without CJK glyphs)`);
+      changed = true;
+    }
+    if (!changed) return { file, changed: false };
+    zip.file(opfPath, new XMLSerializer().serializeToString(doc));
+    // Rebuild with mimetype first and stored, as EPUB requires.
+    const out = new JSZip();
+    const mimetype = zip.file("mimetype");
+    if (mimetype)
+      out.file("mimetype", await mimetype.async("uint8array"), { compression: "STORE" });
+    for (const [path, entry] of Object.entries(zip.files)) {
+      if (entry.dir || path === "mimetype") continue;
+      out.file(path, await entry.async("uint8array"), { date: entry.date });
+    }
+    const blob = await out.generateAsync({
+      type: "blob",
+      mimeType: "application/epub+zip",
+      compression: "DEFLATE",
+    });
+    return {
+      file: new File([blob], file.name, {
+        type: "application/epub+zip",
+        lastModified: file.lastModified,
+      }),
+      changed: true,
+    };
+  }
+
   // metadata.dev identifies the book and rewrites its cover, title, author,
   // description and series; the text is not touched. This uploads the whole
   // file to that service, so it only runs when the user turned it on.
@@ -206,7 +288,7 @@ export function createEpub(ctx) {
       // Generous timeout: identifying a book the service has never seen
       // can take minutes (measured 309 s for one cold book, ~1 s once
       // cached), so the companion app's 90 s would abort exactly the
-      // books that need repair most. The els.status line shows the wait.
+      // books that need repair most. The status line shows the wait.
       const response = await fetchWithTimeout(
         METADATA_API,
         {
@@ -304,13 +386,19 @@ export function createEpub(ctx) {
       }
     }
     let name = file.name;
-    if (prefs.optimize || prefs.rename || repaired) {
-      await ensureEpubTools(prefs.quality, prefs.optimize);
-    }
+    await ensureEpubTools(prefs.quality, prefs.optimize);
     // Optimize after repair so a replaced cover is fitted too; skip only
     // when the pre-optimize already ran and repair changed nothing.
     if (prefs.optimize && !(preOptimized && !repaired)) {
       file = await optimize(file);
+    }
+    let romanized = false;
+    try {
+      const result = await romanizeCreators(file);
+      file = result.file;
+      romanized = result.changed;
+    } catch (error) {
+      logLine("WARN", `Author romanization failed (${error.message || error}); book saved as-is.`);
     }
     // A repaired book has a trustworthy title and author, so it is named
     // after them even without the rename option (companion-app behavior).
@@ -322,7 +410,7 @@ export function createEpub(ctx) {
         /* keep the current name */
       }
     }
-    return { file, name, repaired, optimized: preOptimized || prefs.optimize };
+    return { file, name, repaired, romanized, optimized: preOptimized || prefs.optimize };
   }
   return { processEpub };
 }

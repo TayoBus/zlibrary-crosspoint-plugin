@@ -520,6 +520,7 @@ check(
   state.sd.join(","),
 );
 check("big book: pre-optimize logged", state.log.includes("optimizing first"));
+
 console.log("final status:", await status());
 
 // 9. Multi-upload: several local EPUBs at once, one queue, all saved.
@@ -551,6 +552,64 @@ check(
   ),
   state.sd.join(","),
 );
+
+// 15. CJK author romanized in OPF and filename (太宰治 -> Osamu Dazai).
+await page.evaluate(async () => {
+  window.__sd.set("/Cjk/dazai.epub", await window.__fixtureEpub("No Longer Human", "太宰治"));
+});
+await page.check('[data-role="optimize"]');
+await page.uncheck('[data-role="fix-metadata"]');
+await page.check('[data-role="rename"]');
+await page.fill('[data-role="sd-folder"]', "/Cjk");
+await page.click('[data-role="sd-list"]');
+await page.waitForFunction(
+  () => document.querySelector('[data-role="sd-results"]').textContent.includes("dazai.epub"),
+  null,
+  { timeout: 10000 },
+);
+await page.evaluate(() => {
+  const rows = [...document.querySelectorAll('[data-role="sd-results"] .zl-result')];
+  rows
+    .find((r) => r.textContent.includes("dazai.epub"))
+    .querySelector("button")
+    .click();
+});
+await page.waitForFunction(
+  () => document.querySelector('[data-role="log"]').textContent.includes("romanized"),
+  null,
+  { timeout: 30000 },
+);
+await page.waitForFunction(
+  () => [...window.__sd.keys()].some((k) => k.includes("Osamu Dazai")),
+  null,
+  { timeout: 30000 },
+);
+state = await page.evaluate(async () => {
+  const blob =
+    window.__sd.get("/Cjk/No Longer Human - Osamu Dazai.epub") ||
+    window.__sd.get("/Cjk/dazai.epub");
+  let opf = "";
+  if (blob) {
+    const zip = await window.__JSZip.loadAsync(await blob.arrayBuffer());
+    opf = await zip.file("OPS/content.opf").async("string");
+  }
+  return {
+    sd: [...window.__sd.keys()],
+    opf,
+    log: document.querySelector('[data-role="log"]').textContent,
+  };
+});
+check(
+  "romanize: renamed with latin author",
+  state.sd.includes("/Cjk/No Longer Human - Osamu Dazai.epub"),
+  state.sd.join(","),
+);
+check(
+  "romanize: OPF creator latin, original in file-as",
+  state.opf.includes(">Osamu Dazai<") && state.opf.includes("太宰治"),
+  state.opf.slice(0, 300),
+);
+check("romanize: logged", state.log.includes("romanized"));
 
 await browser.close();
 server.stop();

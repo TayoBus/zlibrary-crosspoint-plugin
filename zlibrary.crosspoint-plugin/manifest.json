@@ -3,7 +3,7 @@
   "title": "Z-Library",
   "description": "Search and download EPUBs from your Z-Library account, with EPUB optimization and metadata repair",
   "mount": "settings",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "Codex",
   "files": [
     "manifest.json",
