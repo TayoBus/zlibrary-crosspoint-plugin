@@ -131,10 +131,11 @@ CrossPoint.registerPlugin((container, api) => {
         </span>
       </label>
       <div class="zl-row">
-        <label>Or upload an EPUB from this device
-          <input data-role="upload-file" type="file" accept=".epub,application/epub+zip">
+        <label>Or upload EPUBs from this device (you can pick several)
+          <input data-role="upload-file" type="file" accept=".epub,application/epub+zip" multiple>
         </label>
-        <button data-role="upload" type="button">Upload EPUB</button>
+        <button data-role="upload" type="button">Upload EPUBs</button>
+        <button data-role="upload-stop" type="button" hidden>Stop after current book</button>
       </div>
       <div class="zl-row">
         <label>Or fix a book already on the SD card
@@ -921,23 +922,58 @@ CrossPoint.registerPlugin((container, api) => {
     }
   }
 
+  // One or many local EPUBs: same options for all, processed one at a
+  // time (the pipeline shares optimizer globals). A failure on one book
+  // is logged and the queue moves on.
   async function uploadLocalEpub(button) {
-    const file = uploadFileInput.files && uploadFileInput.files[0];
-    if (!file) throw new Error("Choose an EPUB file first.");
-    if (!/\.epub$/i.test(file.name)) throw new Error("Only .epub files can be uploaded here.");
+    const files = [...(uploadFileInput.files || [])];
+    if (!files.length) throw new Error("Choose an EPUB file first.");
+    const bad = files.find((file) => !/\.epub$/i.test(file.name));
+    if (bad) throw new Error(`Only .epub files can be uploaded here (“${bad.name}” is not one).`);
     if (busy) throw new Error("Another book is still being saved. Wait for it to finish.");
     const prefs = currentPrefs();
     destFolder(prefs); // validate before doing any work
+    const stopButton = $("upload-stop");
     busy = true;
+    stopBatch = false;
     button.disabled = true;
+    stopButton.hidden = files.length < 2;
+    stopButton.disabled = false;
     clearLogLines();
+    let saved = 0;
+    const failed = [];
     try {
-      const { path, note } = await saveProcessed(file, prefs, file.name);
-      setStatus(`Saved to ${path}.${note}`);
-      uploadFileInput.value = "";
+      for (let i = 0; i < files.length; i++) {
+        if (stopBatch) {
+          logLine("BATCH", `Stopped before “${files[i].name}”; ${files.length - i} book(s) not processed.`);
+          break;
+        }
+        if (files.length > 1) {
+          setStatus(`Upload ${i + 1}/${files.length}: “${files[i].name}”…`);
+          logLine("BATCH", `[${i + 1}/${files.length}] ${files[i].name}`);
+        }
+        try {
+          const { path, note } = await saveProcessed(files[i], prefs, files[i].name);
+          saved++;
+          if (files.length === 1) setStatus(`Saved to ${path}.${note}`);
+          else logLine("BATCH", `saved to ${path}.${note}`);
+        } catch (error) {
+          failed.push(files[i].name);
+          logLine("BATCH", `FAILED: ${error.message || error}`);
+        }
+      }
+      if (files.length > 1) {
+        setStatus(`Upload done: ${saved} saved` +
+          (failed.length ? `, ${failed.length} failed (${failed.join(", ")}). See log.` : "."),
+          failed.length > 0);
+      } else if (failed.length) {
+        throw new Error(`Upload failed: ${failed[0]}. See log.`);
+      }
+      if (!failed.length) uploadFileInput.value = "";
     } finally {
       busy = false;
       button.disabled = false;
+      stopButton.hidden = true;
     }
   }
 
@@ -1149,6 +1185,11 @@ CrossPoint.registerPlugin((container, api) => {
   $("next").addEventListener("click", async () => {
     try { await searchBooks(currentPage + 1); }
     catch (error) { setStatus(error.message || "Search failed.", true); }
+  });
+
+  $("upload-stop").addEventListener("click", (event) => {
+    stopBatch = true;
+    event.currentTarget.disabled = true;
   });
 
   $("upload").addEventListener("click", async (event) => {
