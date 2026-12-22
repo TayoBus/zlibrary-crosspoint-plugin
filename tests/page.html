@@ -1,0 +1,160 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>zlibrary plugin test harness</title>
+<div id="container"></div>
+<script>
+  // Mock SD card + captured uploads, inspected by the test driver.
+  window.__sd = new Map();
+  window.__uploads = [];
+  window.__fetchToSdCalls = [];
+  window.__metadataCalls = 0;
+  window.__searchBodies = [];
+
+  async function fixtureEpub(title, author) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1200; canvas.height = 1800;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#f03060'; ctx.fillRect(0, 0, 1200, 900);
+    const png = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+    const zip = new window.__JSZip();
+    zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+    zip.file('META-INF/container.xml', '<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
+    zip.file('OPS/content.opf', `<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>${title}</dc:title><dc:creator>${author}</dc:creator><dc:identifier id="book-id">urn:test:book</dc:identifier><meta name="cover" content="cover"/></metadata>
+<manifest><item id="cover" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+<item id="page" href="text/page.xhtml" media-type="application/xhtml+xml"/>
+<item id="font" href="fonts/body.ttf" media-type="font/ttf"/>
+<item id="css" href="styles/book.css" media-type="text/css"/></manifest>
+<spine><itemref idref="page"/></spine></package>`);
+    zip.file('OPS/images/cover.png', png);
+    zip.file('OPS/text/page.xhtml', '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter</title></head><body><p><img src="../images/cover.png"/></p><p>Readable text stays here.</p></body></html>');
+    zip.file('OPS/styles/book.css', "@font-face{font-family:Book;src:url('../fonts/body.ttf')}p{margin:1em}");
+    zip.file('OPS/fonts/body.ttf', new Uint8Array([0, 1, 2, 3]));
+    return zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
+  }
+  window.__fixtureEpub = fixtureEpub;
+
+  // Mock metadata.dev: rewrite title/author in the OPF, report the fix.
+  async function metadataRepair(file) {
+    (window.__metadataSizes = window.__metadataSizes || []).push(file.size);
+    window.__metadataCalls++;
+    const zip = await window.__JSZip.loadAsync(await file.arrayBuffer());
+    const opfPath = 'OPS/content.opf';
+    let opf = await zip.file(opfPath).async('string');
+    opf = opf.replace(/<dc:title>[^<]*<\/dc:title>/, '<dc:title>Fixed Title</dc:title>')
+             .replace(/<dc:creator>[^<]*<\/dc:creator>/, '<dc:creator>Fixed Author</dc:creator>');
+    zip.file(opfPath, opf);
+    const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
+    const report = { issues: [{ field: 'title', was: 'hobbit_final_v2', now: 'Fixed Title' }], notes: ['Identified by ISBN'] };
+    return new Response(blob, { status: 200, headers: { 'x-report': encodeURIComponent(JSON.stringify(report)) } });
+  }
+
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (url, options = {}) => {
+    const u = new URL(url, location.href);
+    if (u.href === 'https://api.metadata.dev/epub' && !location.search.includes('real-metadata')) return metadataRepair(options.body);
+    if (u.pathname === '/api/status') return Response.json({ device: 'sticky', embeddedFonts: false, version: 'test' });
+    if (u.pathname === '/plugin') return new Response('not found', { status: 404 });
+    if (u.pathname === '/download') {
+      const blob = window.__sd.get(u.searchParams.get('path'));
+      return blob ? new Response(blob, { status: 200 }) : new Response('nf', { status: 404 });
+    }
+    if (u.pathname === '/api/files') {
+      const folder = u.searchParams.get('path') || '/';
+      const prefix = folder === '/' ? '/' : folder + '/';
+      const seen = new Map();
+      for (const [path, blob] of window.__sd) {
+        if (!path.startsWith(prefix)) continue;
+        const rest = path.slice(prefix.length);
+        if (!rest) continue;
+        const seg = rest.split('/')[0];
+        if (rest.includes('/')) seen.set(seg, { name: seg, size: 0, isDirectory: true, isEpub: false });
+        else seen.set(seg, { name: seg, size: blob.size, isDirectory: false, isEpub: seg.endsWith('.epub') });
+      }
+      return Response.json([...seen.values()]);
+    }
+    if (u.pathname === '/upload') {
+      const file = options.body.get('file');
+      const folder = u.searchParams.get('path');
+      window.__uploads.push({ folder, name: file.name, size: file.size, blob: file });
+      window.__sd.set((folder === '/' ? '' : folder) + '/' + file.name, file);
+      return new Response(`File uploaded successfully: ${file.name}`, { status: 200 });
+    }
+    if (u.pathname === '/mkdir') return new Response('ok', { status: 200 });
+    if (u.pathname === '/delete') {
+      (window.__deletes = window.__deletes || []).push(new URLSearchParams(options.body).get('path'));
+      window.__sd.delete(new URLSearchParams(options.body).get('path'));
+      return new Response('ok', { status: 200 });
+    }
+    return realFetch(url, options);
+  };
+
+  window.__inspectUpload = async (i) => {
+    const up = window.__uploads[i];
+    const bytes = await up.blob.arrayBuffer();
+    const view = new DataView(bytes);
+    if (bytes.byteLength < 30) return { folder: up.folder, name: up.name, size: up.size, paths: [], cover: null, opfText: '' };
+    const nameLen = view.getUint16(26, true);
+    const firstEntry = new TextDecoder().decode(new Uint8Array(bytes, 30, nameLen));
+    const firstCompression = view.getUint16(8, true);
+    const zip = await window.__JSZip.loadAsync(bytes);
+    const paths = Object.keys(zip.files).filter((p) => !zip.files[p].dir);
+    let cover = null;
+    const jpg = paths.find((p) => p.endsWith('.jpg'));
+    if (jpg) {
+      const blob = new Blob([await zip.file(jpg).async('uint8array')], { type: 'image/jpeg' });
+      const img = new Image();
+      img.src = URL.createObjectURL(blob);
+      await img.decode();
+      const c = document.createElement('canvas');
+      c.width = img.width; c.height = img.height;
+      const cx = c.getContext('2d');
+      cx.drawImage(img, 0, 0);
+      cover = { path: jpg, width: img.width, height: img.height, pixel: [...cx.getImageData(10, 10, 1, 1).data] };
+    }
+    const opf = paths.find((p) => p.endsWith('.opf'));
+    return { folder: up.folder, name: up.name, size: up.size, firstEntry, firstCompression, paths, cover,
+             opfText: opf ? await zip.file(opf).async('string') : '' };
+  };
+
+  const api = {
+    name: 'zlibrary',
+    dir: '/.crosspoint/plugins/zlibrary',
+    relay: async (method, url, headers, body) => {
+      if (url.endsWith('/rpc.php')) {
+        return { status: 200, headers: [['set-cookie', 'remix_userid=42; Path=/'], ['set-cookie', 'remix_userkey=secretkey; Path=/']], body: '{}' };
+      }
+      if (url.endsWith('/eapi/user/profile')) {
+        const q = window.__quota || { downloads_today: 3, downloads_limit: 10 };
+        return { status: 200, headers: [], body: JSON.stringify({ success: 1, user: q }) };
+      }
+      if (url.endsWith('/eapi/book/search')) {
+        window.__searchBodies.push(body);
+        return { status: 200, headers: [], body: JSON.stringify({ books: [{ id: 7, hash: 'abc', title: 'Search Result Title', author: 'Some Author', extension: 'epub', filesizeString: '1 MB' }] }) };
+      }
+      if (url.includes('/eapi/book/7/abc/file')) {
+        return { status: 200, headers: [], body: JSON.stringify(window.__noLink ? { success: 1 } : { file: { downloadLink: 'https://files.example/book.epub' } }) };
+      }
+      throw new Error('unexpected relay ' + url);
+    },
+    fetchToSd: async (url, dest, headers) => {
+      window.__fetchToSdCalls.push({ url, dest });
+      const blob = await fixtureEpub('Original Title', 'Original Author');
+      window.__sd.set(dest, blob);
+      return { status: 200, bytes: blob.size, complete: true, total: blob.size };
+    },
+    writeFile: async () => { throw new Error('writeFile should not be used'); },
+    crypto: async () => ({}),
+    registerAction: () => {},
+    pluginFile: (f) => '/plugin?name=zlibrary&file=' + encodeURIComponent(f),
+  };
+
+  window.CrossPoint = {
+    registerPlugin(fn) { window.__render = () => fn(document.getElementById('container'), api); },
+  };
+</script>
+<script src="/js/jszip.min.js"></script>
+<script>window.__JSZip = JSZip; delete window.JSZip; /* plugin must load its own */</script>
+<script src="/plugin.js"></script>
+<script>window.__render();</script>
